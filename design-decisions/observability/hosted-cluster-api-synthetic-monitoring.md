@@ -209,11 +209,13 @@ All policies are PromQL (`conditionPrometheusQueryLanguage`), one set per MC pro
     unless on() (sum(ELIGIBLE == bool 0) / count(ELIGIBLE) > 0.5 and count(count by (cluster_id) (ELIGIBLE)) >= 3)
   ```
   The condition duration is 60s, effectively two consecutive failed probes. A missing load balancer is an `api_up == 0` and pages through the same alert.
-* **Sustained API down (page, backstop):** the same per-cluster condition without the MC-wide inhibition, held for 15 minutes:
+* **Sustained API down (page, flapping backstop):** a cluster down for 15 minutes while the MC-wide condition held at some point in the last 15 minutes but not throughout:
   ```promql
   (ELIGIBLE == 0)
+    and on() (max_over_time(MC_WIDE[15m:1m]) == 1)
+    unless on() (min_over_time(MC_WIDE[15m:1m]) == 1)
   ```
-  The per-cluster and MC-wide conditions are instantaneous (60s durations over 30s evaluations), so a third cluster flapping in step with the 60s probe cadence right at the MC-wide threshold can keep both resetting. This backstop still pages for a sustained outage on one cluster, and covers the case where the MC-wide policy is disabled during an incident. If many clusters page together after 15 minutes, it is the same MC-wide problem.
+  where `MC_WIDE` is the MC-wide condition as a 0/1 series. The per-cluster and MC-wide conditions are instantaneous (60s durations over 30s evaluations), so a third cluster flapping in step with the 60s probe cadence right at the MC-wide threshold can keep both resetting. This backstop covers exactly that: it stays quiet for an isolated outage (no MC-wide moment, so `HcApiDown` pages) and during a stable MC-wide outage (held throughout, so the MC-wide alert pages once), so it neither duplicates a page nor fans out. Validated against simulated stable, flapping and isolated scenarios.
 * **MC-wide probe failure (page, once):** `sum(ELIGIBLE == bool 0) / count(ELIGIBLE) > 0.5 and count(count by (cluster_id) (ELIGIBLE)) >= 3`. This points at the prober, the egress path or the MC rather than individual clusters. Per-cluster pages are inhibited while it holds, so the diagnose agent and on-call get one alert, not up to 100 per path. The page and its inhibition use the same eligible set, so silenced clusters can't trigger it or dilute it. The ratio counts (cluster, path) series, so a PublicAndPrivate cluster counts twice, and at least 3 distinct clusters must be monitored; with fewer, one cluster being down (both of its paths) could otherwise look like an MC-wide failure and suppress its own page. The inhibition is part of the per-cluster query, so disabling the MC-wide policy does not lift it.
 * **Eligibility telemetry missing (ticket/warning):** a probed cluster with no `hcp:cluster:alertable` series, meaning the join data is stale or the recording rule stopped:
   ```promql
@@ -372,6 +374,7 @@ Estimates for **1,000 hosted clusters** (10 MCs × 100), half of them PublicAndP
   * `NO_PRIVATE_LB` / `NO_PUBLIC_LB`: GKE has no forwarding rule for the cluster's `private-router` / `router` Service. Check the Service's events and status.
   * MC-wide alert: prober, egress subnet or MC.
   * Prober-health alert with `HOSTEDCLUSTER_LIST_FAILED` in the logs: the prober's Kubernetes access (RBAC binding, IAM role, DNS endpoint).
+* **Opting out:** `enable_hc_api_prober = false` in a management cluster's workspace removes the probers, and the same setting turns off the prober alerts (the ArgoCD cluster secret carries it to the alerting-policies chart), so no heartbeat alert exists for monitors that don't.
 * **Planned maintenance:** silence clusters through the existing `hypershift_cluster_silence_alerts` / `hcp:cluster:alertable` mechanism.
 
 ## Resolved
